@@ -21,6 +21,7 @@ use self::scheduler_minrtt::*;
 use self::scheduler_redundant::*;
 use self::scheduler_rr::*;
 use self::scheduler_leocc::*;
+use self::scheduler_starlink::*;
 use crate::connection::path::PathMap;
 use crate::connection::space::PacketNumSpaceMap;
 use crate::connection::space::SentPacket;
@@ -88,6 +89,9 @@ pub enum MultipathAlgorithm {
 
     // for leo
     Leocc,
+
+    //for starlink
+    StarlinkRedundant,
 }
 
 impl FromStr for MultipathAlgorithm {
@@ -102,7 +106,9 @@ impl FromStr for MultipathAlgorithm {
             Ok(MultipathAlgorithm::RoundRobin)
         } else if algor.eq_ignore_ascii_case("leocc"){
             Ok(MultipathAlgorithm::Leocc)
-        } else {
+        }else if algor.eq_ignore_ascii_case("starlink"){
+            Ok(MultipathAlgorithm::StarlinkRedundant)
+        }else {
             Err(Error::InvalidConfig("unknown".into()))
         }
     }
@@ -114,7 +120,8 @@ pub(crate) fn build_multipath_scheduler(conf: &MultipathConfig) -> Box<dyn Multi
         MultipathAlgorithm::MinRtt => Box::new(MinRttScheduler::new(conf)),
         MultipathAlgorithm::Redundant => Box::new(RedundantScheduler::new(conf)),
         MultipathAlgorithm::RoundRobin => Box::new(RoundRobinScheduler::new(conf)),
-        MultipathAlgorithm::Leocc => Box::new(LeoccScheduler::new(conf))
+        MultipathAlgorithm::Leocc => Box::new(LeoccScheduler::new(conf)),
+        MultipathAlgorithm::StarlinkRedundant => Box::new(StarlinkRedundantScheduler::new(conf))
     }
 }
 
@@ -124,6 +131,7 @@ pub(crate) fn buffer_required(algor: MultipathAlgorithm) -> bool {
         MultipathAlgorithm::Redundant => true,
         MultipathAlgorithm::RoundRobin => false,
         MultipathAlgorithm::Leocc => true,
+        MultipathAlgorithm::StarlinkRedundant => true,
     }
 }
 
@@ -209,6 +217,9 @@ pub(crate) mod tests {
             ("Leocc", Ok(MultipathAlgorithm::Leocc)),
             ("LeoCC", Ok(MultipathAlgorithm::Leocc)),
             ("LEOCC", Ok(MultipathAlgorithm::Leocc)),
+            ("starlink", Ok(MultipathAlgorithm::StarlinkRedundant)),
+            ("Starlink", Ok(MultipathAlgorithm::StarlinkRedundant)),
+            ("STARLINK", Ok(MultipathAlgorithm::StarlinkRedundant)),
             ("redun", Err(Error::InvalidConfig("unknown".into()))),
         ];
 
@@ -222,3 +233,4 @@ mod scheduler_minrtt;
 mod scheduler_redundant;
 mod scheduler_rr;
 pub mod scheduler_leocc;
+mod scheduler_starlink; // 追加
