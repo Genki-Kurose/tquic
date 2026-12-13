@@ -1100,6 +1100,11 @@ impl Recovery {
         };
         qlog.add_event_data(Instant::now(), ev_data).ok();
     }
+    // src/connection/recovery.rs (impl Recovery 内)
+    /// 現在の連続 PTO 発生回数を返す
+    pub(crate) fn pto_count(&self) -> usize {
+        self.pto_count
+    }
 }
 
 /// Metrics used for emitting qlog RecoveryMetricsUpdated event.

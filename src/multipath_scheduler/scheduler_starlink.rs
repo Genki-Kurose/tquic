@@ -26,6 +26,9 @@ const DEFAULT_WARMUP_LEAD_MS: u64 = 2_000;
 /// 事前起床用パケットを許容する最大ウィンドウ幅（取りこぼし防止の上限）
 const WARMUP_MAX_DURATION_MS: u64 = 100;
 
+/// 通常時にプライマリパス異常（長期瞬断）とみなして 4G へ退避する連続 PTO 回数
+const DEFAULT_PRIMARY_STALL_PTO: usize = 2;
+
 /// Starlink 接続再構成タイミング連動・ハイブリッド冗長スケジューラ
 pub struct StarlinkRedundantScheduler {
     /// 冗長送信（パケット複製・同時送信）を委譲するスケジューラ
@@ -38,17 +41,16 @@ pub struct StarlinkRedundantScheduler {
     primary_path_id: usize,
     /// 直近の on_select が冗長ウィンドウ内だったか（on_sent との整合用）
     in_redundant_window: bool,
-    // 追加: 事前ウェイクアップ制御用
+    /// 事前起床のリードタイム (ms)
     warmup_lead_ms: u64,
+    /// 最後に事前起床 PING を予約した 15 秒スロット識別子
     last_warmup_slot: Option<i64>,
-    in_warmup_shot: bool,
-    // 追加: 事前起床でプライマリ(Starlink)から先に送信済みか
-    warmup_primary_sent: bool,
+    /// 通常時に 4G へ緊急フォールバックする連続 PTO 閾値
+    primary_stall_pto: usize,
 }
 
 impl StarlinkRedundantScheduler {
     pub fn new(conf: &MultipathConfig) -> Self {
-        // 環境変数があれば優先し、未指定ならデフォルト定数を使用
         let pre_margin_ms = Self::read_env_u64("TQUIC_STARLINK_PRE_MS", DEFAULT_PRE_MARGIN_MS);
         let post_margin_ms = Self::read_env_u64("TQUIC_STARLINK_POST_MS", DEFAULT_POST_MARGIN_MS);
         let primary_path_id =
@@ -56,6 +58,10 @@ impl StarlinkRedundantScheduler {
                 as usize;
         let warmup_lead_ms =
             Self::read_env_u64("TQUIC_STARLINK_WARMUP_MS", DEFAULT_WARMUP_LEAD_MS);
+        let primary_stall_pto = Self::read_env_u64(
+            "TQUIC_STARLINK_STALL_PTO",
+            DEFAULT_PRIMARY_STALL_PTO as u64,
+        ) as usize;
 
         Self {
             redundant: RedundantScheduler::new(conf),
@@ -65,12 +71,10 @@ impl StarlinkRedundantScheduler {
             in_redundant_window: false,
             warmup_lead_ms,
             last_warmup_slot: None,
-            in_warmup_shot: false,
-            warmup_primary_sent: false,
+            primary_stall_pto,
         }
     }
 
-    /// コード内から直接マージンを変更するためのセッター
     pub fn set_margins_ms(&mut self, pre_margin_ms: u64, post_margin_ms: u64) {
         self.pre_margin_ms = pre_margin_ms;
         self.post_margin_ms = post_margin_ms;
@@ -83,7 +87,6 @@ impl StarlinkRedundantScheduler {
             .unwrap_or(default)
     }
 
-    /// 現在時刻（UNIX 時刻）が再構成の同時送信ウィンドウ内か判定する
     fn is_in_reconfig_window(&self) -> bool {
         let now_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_millis() as i64,
@@ -92,14 +95,12 @@ impl StarlinkRedundantScheduler {
         Self::check_window_at(now_ms, self.pre_margin_ms, self.post_margin_ms)
     }
 
-    /// 任意の UNIX 時刻 (ms) に対するウィンドウ判定（テスト容易性のため分離）
     fn check_window_at(unix_ms: i64, pre_margin_ms: u64, post_margin_ms: u64) -> bool {
         let ms_in_minute = unix_ms.rem_euclid(ONE_MINUTE_MS);
         let pre = pre_margin_ms as i64;
         let post = post_margin_ms as i64;
 
         for &target_ms in &RECONFIG_TARGETS_MS {
-            // 60秒境界をまたいでも正しく判定できるよう符号付き円環差分を計算
             let mut delta = ms_in_minute - target_ms;
             if delta > ONE_MINUTE_MS / 2 {
                 delta -= ONE_MINUTE_MS;
@@ -114,44 +115,11 @@ impl StarlinkRedundantScheduler {
         false
     }
 
-/// 通常時のパス選択：
-    /// プライマリパス（path0）が active である限り path0 のみを使用する。
-    /// path0 が一時的に CWND 制限 (!can_send) でも path1 へ溢れさせず Error::Done を返す。
-    /// path0 自体が非アクティブ（切断・未検証等）な場合のみ他パスへフォールバックする。
-    fn select_primary_or_fallback(&self, paths: &mut PathMap) -> Result<usize> {
-        let mut primary_active = false;
-        let mut fallback_pid = None;
-
-        for (pid, path) in paths.iter_mut() {
-            if pid == self.primary_path_id {
-                if path.active() {
-                    primary_active = true;
-                    if path.recovery.can_send() {
-                        return Ok(pid);
-                    }
-                }
-                continue;
-            }
-
-            if fallback_pid.is_none() && path.active() && path.recovery.can_send() {
-                fallback_pid = Some(pid);
-            }
-        }
-
-        // プライマリパスが生存中なら、CWND 回復待ちでも path1 には流さない
-        if primary_active {
-            return Err(crate::Error::Done);
-        }
-
-        // プライマリパスが非アクティブ（障害・切断等）の場合のみフォールバック
-        if let Some(pid) = fallback_pid {
-            return Ok(pid);
-        }
-
-        Err(crate::Error::Done)
-    }
     /// 現在時刻が「再構成の warmup_lead_ms 前」の事前起床タイミングならスロット識別子を返す
     fn current_warmup_slot(&self) -> Option<i64> {
+        if self.warmup_lead_ms == 0 {
+            return None;
+        }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
         let minute_idx = now_ms.div_euclid(ONE_MINUTE_MS);
         let ms_in_minute = now_ms.rem_euclid(ONE_MINUTE_MS);
@@ -176,6 +144,47 @@ impl StarlinkRedundantScheduler {
         }
         None
     }
+
+    /// 通常時のパス選択：
+    /// - プライマリパス（path0）が健全（active かつ連続 PTO が閾値未満）な限り path0 のみを使用
+    /// - path0 が一時的に CWND 満杯 (!can_send) でも 4G へ溢れさせず Error::Done を返す
+    /// - path0 が非アクティブ、または連続 PTO >= primary_stall_pto（実遮断中）のときだけ 4G へ緊急フォールバック
+    fn select_primary_or_fallback(&self, paths: &mut PathMap) -> Result<usize> {
+        let mut primary_healthy = false;
+        let mut fallback_pid = None;
+
+        for (pid, path) in paths.iter_mut() {
+            if pid == self.primary_path_id {
+                if path.active() {
+                    let is_stalled = path.recovery.pto_count() >= self.primary_stall_pto;
+                    if !is_stalled {
+                        primary_healthy = true;
+                        if path.recovery.can_send() {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if fallback_pid.is_none() && path.active() && path.recovery.can_send() {
+                fallback_pid = Some(pid);
+            }
+        }
+
+        // プライマリが健全なら CWND 回復待ちでも 4G へは流さない
+        if primary_healthy {
+            return Err(crate::Error::Done);
+        }
+
+        // プライマリが非アクティブ、または連続 PTO でストール中なら 4G へ退避
+        // （Starlink 復旧時に ACK を 1 発受け取ると pto_count=0 にリセットされ自動で Starlink へ戻る）
+        if let Some(pid) = fallback_pid {
+            return Ok(pid);
+        }
+
+        Err(crate::Error::Done)
+    }
 }
 
 impl MultipathScheduler for StarlinkRedundantScheduler {
@@ -188,26 +197,20 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         self.in_redundant_window = self.is_in_reconfig_window();
 
         if self.in_redundant_window {
-            self.in_warmup_shot = false;
-            self.warmup_primary_sent = false;
             return self.redundant.on_select(paths, spaces, streams);
         }
 
-        // 再構成の約2秒前: まだこのスロットで起床パケットを送っていなければ実行
+        // 再構成の約2秒前: 4Gパスへ STREAM を含まない PING 単体パケットを 1 発だけ送信して事前起床させる
         if let Some(slot) = self.current_warmup_slot() {
             if self.last_warmup_slot != Some(slot) {
-                self.in_warmup_shot = true;
-                if !self.warmup_primary_sent {
-                    // 1発目は必ず Starlink(path0) を選択し、新規データの 4G 単独送信を防ぐ
-                    return self.select_primary_or_fallback(paths);
-                } else {
-                    // 2発目で複製パケットを 4G(path1) へ送る
-                    return self.redundant.on_select(paths, spaces, streams);
+                for (pid, path) in paths.iter_mut() {
+                    if pid != self.primary_path_id && path.active() && path.recovery.can_send() {
+                        path.need_send_ping = true;
+                        self.last_warmup_slot = Some(slot);
+                        return Ok(pid);
+                    }
                 }
             }
-        } else {
-            self.in_warmup_shot = false;
-            self.warmup_primary_sent = false;
         }
 
         self.select_primary_or_fallback(paths)
@@ -225,26 +228,6 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         if self.in_redundant_window {
             self.redundant
                 .on_sent(packet, now, path_id, paths, spaces, streams);
-        } else if self.in_warmup_shot {
-            if path_id == self.primary_path_id {
-                // Starlink(path0) の1発目だけ複製登録する（連続複製を防止）
-                if !self.warmup_primary_sent {
-                    self.redundant
-                        .on_sent(packet, now, path_id, paths, spaces, streams);
-                    self.warmup_primary_sent = true;
-                }
-            } else {
-                // フェイルセーフ: 仮に path0 が非STREAMパケットで空振りして
-                // 4G側が新規データを送ってしまった場合でも、即座に Starlink 側へ複製する
-                self.redundant
-                    .on_sent(packet, now, path_id, paths, spaces, streams);
-
-                if let Some(slot) = self.current_warmup_slot() {
-                    self.last_warmup_slot = Some(slot);
-                }
-                self.in_warmup_shot = false;
-                self.warmup_primary_sent = false;
-            }
         }
     }
 
@@ -262,19 +245,16 @@ mod tests {
         let pre = 300;
         let post = 500;
 
-        // 12秒前後: 11,700ms 〜 12,500ms が true
         assert!(!StarlinkRedundantScheduler::check_window_at(11_699, pre, post));
         assert!(StarlinkRedundantScheduler::check_window_at(11_700, pre, post));
         assert!(StarlinkRedundantScheduler::check_window_at(12_000, pre, post));
         assert!(StarlinkRedundantScheduler::check_window_at(12_500, pre, post));
         assert!(!StarlinkRedundantScheduler::check_window_at(12_501, pre, post));
 
-        // 27秒, 42秒, 57秒
         assert!(StarlinkRedundantScheduler::check_window_at(27_000, pre, post));
         assert!(StarlinkRedundantScheduler::check_window_at(42_000, pre, post));
         assert!(StarlinkRedundantScheduler::check_window_at(57_000, pre, post));
 
-        // 通常時間帯
         assert!(!StarlinkRedundantScheduler::check_window_at(20_000, pre, post));
     }
 }

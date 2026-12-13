@@ -2044,7 +2044,10 @@ impl Connection {
         self.try_write_buffered_frames(out, st, pkt_type, path_id)?;
 
         // Write STREAM frames
-        self.try_write_stream_frames(out, st, pkt_type, path_id)?;
+        // 事前起床等の PING 専用送信時は STREAM データを相乗りさせない
+        if !self.paths.get(path_id)?.need_send_ping {
+            self.try_write_stream_frames(out, st, pkt_type, path_id)?;
+        }
 
         // Write a NEW_TOKEN frame
         self.try_write_new_token_frame(out, st, pkt_type, path_id)?;

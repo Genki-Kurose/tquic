@@ -99,7 +99,7 @@ pub struct Path {
     pub(super) dplpmtud: Dplpmtud,
 
     /// Whether a Ping frame should be sent on the path.
-    pub(super) need_send_ping: bool,
+    pub(crate) need_send_ping: bool,
 
     /// Trace id.
     trace_id: String,
