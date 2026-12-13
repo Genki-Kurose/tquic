@@ -42,6 +42,8 @@ pub struct StarlinkRedundantScheduler {
     warmup_lead_ms: u64,
     last_warmup_slot: Option<i64>,
     in_warmup_shot: bool,
+    // 追加: 事前起床でプライマリ(Starlink)から先に送信済みか
+    warmup_primary_sent: bool,
 }
 
 impl StarlinkRedundantScheduler {
@@ -64,6 +66,7 @@ impl StarlinkRedundantScheduler {
             warmup_lead_ms,
             last_warmup_slot: None,
             in_warmup_shot: false,
+            warmup_primary_sent: false,
         }
     }
 
@@ -186,17 +189,25 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
 
         if self.in_redundant_window {
             self.in_warmup_shot = false;
+            self.warmup_primary_sent = false;
             return self.redundant.on_select(paths, spaces, streams);
         }
 
-        // 再構成の約2秒前: まだこのスロットで起床パケットを送っていなければ1発だけ冗長送信を許可
+        // 再構成の約2秒前: まだこのスロットで起床パケットを送っていなければ実行
         if let Some(slot) = self.current_warmup_slot() {
             if self.last_warmup_slot != Some(slot) {
                 self.in_warmup_shot = true;
-                return self.redundant.on_select(paths, spaces, streams);
+                if !self.warmup_primary_sent {
+                    // 1発目は必ず Starlink(path0) を選択し、新規データの 4G 単独送信を防ぐ
+                    return self.select_primary_or_fallback(paths);
+                } else {
+                    // 2発目で複製パケットを 4G(path1) へ送る
+                    return self.redundant.on_select(paths, spaces, streams);
+                }
             }
         } else {
             self.in_warmup_shot = false;
+            self.warmup_primary_sent = false;
         }
 
         self.select_primary_or_fallback(paths)
@@ -215,15 +226,24 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
             self.redundant
                 .on_sent(packet, now, path_id, paths, spaces, streams);
         } else if self.in_warmup_shot {
-            // プライマリで送ったパケットを1回だけ複製し、4G側(非プライマリ)で送信完了したら即終了
             if path_id == self.primary_path_id {
+                // Starlink(path0) の1発目だけ複製登録する（連続複製を防止）
+                if !self.warmup_primary_sent {
+                    self.redundant
+                        .on_sent(packet, now, path_id, paths, spaces, streams);
+                    self.warmup_primary_sent = true;
+                }
+            } else {
+                // フェイルセーフ: 仮に path0 が非STREAMパケットで空振りして
+                // 4G側が新規データを送ってしまった場合でも、即座に Starlink 側へ複製する
                 self.redundant
                     .on_sent(packet, now, path_id, paths, spaces, streams);
-            } else {
+
                 if let Some(slot) = self.current_warmup_slot() {
                     self.last_warmup_slot = Some(slot);
                 }
                 self.in_warmup_shot = false;
+                self.warmup_primary_sent = false;
             }
         }
     }
