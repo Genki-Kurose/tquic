@@ -97,28 +97,40 @@ impl StarlinkRedundantScheduler {
         false
     }
 
-    /// 通常時のパス選択：プライマリパス（衛星回線）を優先し、送信不可なら他のアクティブパスへフォールバック
+/// 通常時のパス選択：
+    /// プライマリパス（path0）が active である限り path0 のみを使用する。
+    /// path0 が一時的に CWND 制限 (!can_send) でも path1 へ溢れさせず Error::Done を返す。
+    /// path0 自体が非アクティブ（切断・未検証等）な場合のみ他パスへフォールバックする。
     fn select_primary_or_fallback(&self, paths: &mut PathMap) -> Result<usize> {
+        let mut primary_active = false;
         let mut fallback_pid = None;
 
         for (pid, path) in paths.iter_mut() {
-            // ※ TQUIC のバージョンにより path.active() / path.recovery.can_send() の名称を確認してください
-            if !path.active() || !path.recovery.can_send() {
+            if pid == self.primary_path_id {
+                if path.active() {
+                    primary_active = true;
+                    if path.recovery.can_send() {
+                        return Ok(pid);
+                    }
+                }
                 continue;
             }
-            if pid == self.primary_path_id {
-                return Ok(pid);
-            }
-            if fallback_pid.is_none() {
+
+            if fallback_pid.is_none() && path.active() && path.recovery.can_send() {
                 fallback_pid = Some(pid);
             }
         }
 
+        // プライマリパスが生存中なら、CWND 回復待ちでも path1 には流さない
+        if primary_active {
+            return Err(crate::Error::Done);
+        }
+
+        // プライマリパスが非アクティブ（障害・切断等）の場合のみフォールバック
         if let Some(pid) = fallback_pid {
             return Ok(pid);
         }
 
-        // すべて輻輳制御等で送信不可な場合は既存のエラーまたはプライマリを返す
         Err(crate::Error::Done)
     }
 }
@@ -150,8 +162,8 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         spaces: &mut PacketNumSpaceMap,
         streams: &mut StreamMap,
     ) {
-        // ウィンドウ内の場合のみ RedundantScheduler::on_sent を呼び出して他パスへパケットを複製する
-        if self.in_redundant_window || self.is_in_reconfig_window() {
+        // on_select 時点のウィンドウ判定と厳密に一致させて複製する
+        if self.in_redundant_window {
             self.redundant
                 .on_sent(packet, now, path_id, paths, spaces, streams);
         }
