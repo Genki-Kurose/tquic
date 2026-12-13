@@ -21,6 +21,11 @@ const DEFAULT_POST_MARGIN_MS: u64 = 500;
 /// 通常時に優先するパス ID（衛星回線で最初に確立したパス = 0 を想定）
 const DEFAULT_PRIMARY_PATH_ID: usize = 0;
 
+/// 4G 回線を RRC_IDLE から事前起床させる時刻（再構成の何 ms 前か）
+const DEFAULT_WARMUP_LEAD_MS: u64 = 2_000;
+/// 事前起床用パケットを許容する最大ウィンドウ幅（取りこぼし防止の上限）
+const WARMUP_MAX_DURATION_MS: u64 = 100;
+
 /// Starlink 接続再構成タイミング連動・ハイブリッド冗長スケジューラ
 pub struct StarlinkRedundantScheduler {
     /// 冗長送信（パケット複製・同時送信）を委譲するスケジューラ
@@ -33,6 +38,10 @@ pub struct StarlinkRedundantScheduler {
     primary_path_id: usize,
     /// 直近の on_select が冗長ウィンドウ内だったか（on_sent との整合用）
     in_redundant_window: bool,
+    // 追加: 事前ウェイクアップ制御用
+    warmup_lead_ms: u64,
+    last_warmup_slot: Option<i64>,
+    in_warmup_shot: bool,
 }
 
 impl StarlinkRedundantScheduler {
@@ -43,6 +52,8 @@ impl StarlinkRedundantScheduler {
         let primary_path_id =
             Self::read_env_u64("TQUIC_STARLINK_PRIMARY_PID", DEFAULT_PRIMARY_PATH_ID as u64)
                 as usize;
+        let warmup_lead_ms =
+            Self::read_env_u64("TQUIC_STARLINK_WARMUP_MS", DEFAULT_WARMUP_LEAD_MS);
 
         Self {
             redundant: RedundantScheduler::new(conf),
@@ -50,6 +61,9 @@ impl StarlinkRedundantScheduler {
             post_margin_ms,
             primary_path_id,
             in_redundant_window: false,
+            warmup_lead_ms,
+            last_warmup_slot: None,
+            in_warmup_shot: false,
         }
     }
 
@@ -133,6 +147,32 @@ impl StarlinkRedundantScheduler {
 
         Err(crate::Error::Done)
     }
+    /// 現在時刻が「再構成の warmup_lead_ms 前」の事前起床タイミングならスロット識別子を返す
+    fn current_warmup_slot(&self) -> Option<i64> {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
+        let minute_idx = now_ms.div_euclid(ONE_MINUTE_MS);
+        let ms_in_minute = now_ms.rem_euclid(ONE_MINUTE_MS);
+
+        let start = -(self.warmup_lead_ms as i64);
+        let end = start + (WARMUP_MAX_DURATION_MS as i64);
+
+        for (idx, &target_ms) in RECONFIG_TARGETS_MS.iter().enumerate() {
+            let mut delta = ms_in_minute - target_ms;
+            let mut slot_min = minute_idx;
+            if delta > ONE_MINUTE_MS / 2 {
+                delta -= ONE_MINUTE_MS;
+                slot_min += 1;
+            } else if delta < -(ONE_MINUTE_MS / 2) {
+                delta += ONE_MINUTE_MS;
+                slot_min -= 1;
+            }
+
+            if delta >= start && delta <= end {
+                return Some(slot_min * 4 + idx as i64);
+            }
+        }
+        None
+    }
 }
 
 impl MultipathScheduler for StarlinkRedundantScheduler {
@@ -145,12 +185,21 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         self.in_redundant_window = self.is_in_reconfig_window();
 
         if self.in_redundant_window {
-            // 再構成ウィンドウ内：RedundantScheduler と同様にパスを選択
-            self.redundant.on_select(paths, spaces, streams)
-        } else {
-            // 通常時：衛星パスを優先選択（必要なら MinRttScheduler::on_select への委譲に変更可）
-            self.select_primary_or_fallback(paths)
+            self.in_warmup_shot = false;
+            return self.redundant.on_select(paths, spaces, streams);
         }
+
+        // 再構成の約2秒前: まだこのスロットで起床パケットを送っていなければ1発だけ冗長送信を許可
+        if let Some(slot) = self.current_warmup_slot() {
+            if self.last_warmup_slot != Some(slot) {
+                self.in_warmup_shot = true;
+                return self.redundant.on_select(paths, spaces, streams);
+            }
+        } else {
+            self.in_warmup_shot = false;
+        }
+
+        self.select_primary_or_fallback(paths)
     }
 
     fn on_sent(
@@ -162,10 +211,20 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         spaces: &mut PacketNumSpaceMap,
         streams: &mut StreamMap,
     ) {
-        // on_select 時点のウィンドウ判定と厳密に一致させて複製する
         if self.in_redundant_window {
             self.redundant
                 .on_sent(packet, now, path_id, paths, spaces, streams);
+        } else if self.in_warmup_shot {
+            // プライマリで送ったパケットを1回だけ複製し、4G側(非プライマリ)で送信完了したら即終了
+            if path_id == self.primary_path_id {
+                self.redundant
+                    .on_sent(packet, now, path_id, paths, spaces, streams);
+            } else {
+                if let Some(slot) = self.current_warmup_slot() {
+                    self.last_warmup_slot = Some(slot);
+                }
+                self.in_warmup_shot = false;
+            }
         }
     }
 
