@@ -2043,10 +2043,10 @@ impl Connection {
         // Write buffered frames
         self.try_write_buffered_frames(out, st, pkt_type, path_id)?;
 
-        // src/connection/connection.rs (2045行目付近)
+// src/connection/connection.rs (2045行目付近)
         // Write STREAM frames
-        // 事前起床の PING 専用送信時、および非プライマリパス(4G)の PTO プローブ時は
-        // 新規 STREAM データの 4G 単独送信（全体 RTT スパイクの原因）を防ぐためスキップする
+        // 事前起床 PING・4G の PTO プローブ時、および Starlink(path0) が健全な間の 4G パスでは
+        // 新規 STREAM データの単独送信を禁止する（4G は buffered 複製・PING・ACK のみに限定）
         let is_sub_path_pto = {
             let path = self.paths.get(path_id)?;
             path_id != 0
@@ -2055,7 +2055,13 @@ impl Connection {
                     .get(path.space_id)
                     .is_some_and(|s| s.loss_probes > 0)
         };
-        let skip_stream = self.paths.get(path_id)?.need_send_ping || is_sub_path_pto;
+        let primary_is_healthy = matches!(
+            self.paths.get(0),
+            Ok(p0) if p0.active() && p0.recovery.pto_count() < 2
+        );
+        let skip_stream = self.paths.get(path_id)?.need_send_ping
+            || is_sub_path_pto
+            || (self.flags.contains(EnableMultipath) && path_id != 0 && primary_is_healthy);
 
         if !skip_stream {
             self.try_write_stream_frames(out, st, pkt_type, path_id)?;
