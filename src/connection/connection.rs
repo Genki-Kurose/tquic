@@ -2043,9 +2043,21 @@ impl Connection {
         // Write buffered frames
         self.try_write_buffered_frames(out, st, pkt_type, path_id)?;
 
+        // src/connection/connection.rs (2045行目付近)
         // Write STREAM frames
-        // 事前起床等の PING 専用送信時は STREAM データを相乗りさせない
-        if !self.paths.get(path_id)?.need_send_ping {
+        // 事前起床の PING 専用送信時、および非プライマリパス(4G)の PTO プローブ時は
+        // 新規 STREAM データの 4G 単独送信（全体 RTT スパイクの原因）を防ぐためスキップする
+        let is_sub_path_pto = {
+            let path = self.paths.get(path_id)?;
+            path_id != 0
+                && self
+                    .spaces
+                    .get(path.space_id)
+                    .is_some_and(|s| s.loss_probes > 0)
+        };
+        let skip_stream = self.paths.get(path_id)?.need_send_ping || is_sub_path_pto;
+
+        if !skip_stream {
             self.try_write_stream_frames(out, st, pkt_type, path_id)?;
         }
 
@@ -2053,7 +2065,7 @@ impl Connection {
         self.try_write_new_token_frame(out, st, pkt_type, path_id)?;
 
         // Write a PING frame
-        if ((st.ack_elicit_required && !st.ack_eliciting)
+        if (((st.ack_elicit_required || is_sub_path_pto) && !st.ack_eliciting)
             || self.paths.get_mut(path_id)?.need_send_ping)
             && !self.is_closing()
         {
