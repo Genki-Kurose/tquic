@@ -1,5 +1,8 @@
 // src/multipath_scheduler/scheduler_starlink.rs
 
+use crate::connection::space::BufferType;
+use crate::frame::Frame;
+
 use std::env;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -192,12 +195,24 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
         &mut self,
         paths: &mut PathMap,
         spaces: &mut PacketNumSpaceMap,
-        streams: &mut StreamMap,
+        _streams: &mut StreamMap,
     ) -> Result<usize> {
         self.in_redundant_window = self.is_in_reconfig_window();
 
         if self.in_redundant_window {
-            return self.redundant.on_select(paths, spaces, streams);
+            // 4G 側に最新の複製フレームが 1 パケット積まれていれば、即座に 4G で送り切る
+            for (pid, path) in paths.iter_mut() {
+                if pid == self.primary_path_id || !path.active() || !path.recovery.can_send() {
+                    continue;
+                }
+                if let Some(space) = spaces.get(path.space_id) {
+                    if space.need_send_buffered_frames() {
+                        return Ok(pid);
+                    }
+                }
+            }
+            // それ以外は Starlink(path0) を優先し、path0 ストール時のみフォールバック
+            return self.select_primary_or_fallback(paths);
         }
 
         // 再構成の約2秒前: 4Gパスへ STREAM を含まない PING 単体パケットを 1 発だけ送信して事前起床させる
@@ -219,19 +234,42 @@ impl MultipathScheduler for StarlinkRedundantScheduler {
     fn on_sent(
         &mut self,
         packet: &SentPacket,
-        now: Instant,
+        _now: Instant,
         path_id: usize,
         paths: &mut PathMap,
         spaces: &mut PacketNumSpaceMap,
-        streams: &mut StreamMap,
+        _streams: &mut StreamMap,
     ) {
-        if self.in_redundant_window {
-            self.redundant
-                .on_sent(packet, now, path_id, paths, spaces, streams);
+        if !self.in_redundant_window || packet.buffer_flags.has_buffered() {
+            return;
+        }
+
+        // 4G(非プライマリ)の buffered キューが空かつ送信可能なときだけ最新 1 パケットを複製する
+        // （BBR の 200Mbps 送信で 4G 側バッファに数千パケットが溢れるのを防止）
+        for (pid, path) in paths.iter_mut() {
+            if pid == path_id || !path.active() || !path.recovery.can_send() {
+                continue;
+            }
+            let space = match spaces.get_mut(path.space_id) {
+                Some(space) => space,
+                None => continue,
+            };
+            if space.need_send_buffered_frames() {
+                continue;
+            }
+            for frame in &packet.frames {
+                if let Frame::Stream { .. } = frame {
+                    space.buffered.push_back(frame.clone(), BufferType::High);
+                }
+            }
         }
     }
 
-    fn on_path_updated(&mut self, paths: &mut PathMap, event: crate::multipath_scheduler::PathEvent) {
+    fn on_path_updated(
+        &mut self,
+        paths: &mut PathMap,
+        event: crate::multipath_scheduler::PathEvent,
+    ) {
         self.redundant.on_path_updated(paths, event);
     }
 }
