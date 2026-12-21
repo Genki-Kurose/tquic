@@ -132,6 +132,20 @@ impl Path {
             Self::is_ipv6(&remote_addr),
         );
 
+        let mut path_conf = conf.clone();
+        if !is_initial
+            && std::env::var("TQUIC_SUBPATH_BBR")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        {
+            path_conf.congestion_control_algorithm =
+                crate::congestion_control::CongestionControlAlgorithm::Bbr;
+            eprintln!(
+                "[TQUIC_SUBPATH_BBR] subpath ({:?} -> {:?}) initialized with BBR",
+                local_addr, remote_addr
+            );
+        }
+
         Self {
             local_addr,
             remote_addr,
@@ -139,7 +153,7 @@ impl Path {
             dcid_seq,
             peer_context: None,
             active: false,
-            recovery: Recovery::new(conf),
+            recovery: Recovery::new(&path_conf),
             state,
             recv_chals: VecDeque::new(),
             sent_chals: VecDeque::new(),
