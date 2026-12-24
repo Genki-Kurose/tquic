@@ -21,8 +21,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path;
 use std::path::Path;
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::vec;
 
 use bytes::Bytes;
@@ -261,6 +262,56 @@ pub struct ServerOpt {
 
 const MAX_BUF_SIZE: usize = 65536;
 
+/// CBR 時の 1 回あたり基本書き込みサイズ（H3/QUIC ヘッダ込みで 1200B 未満に収まる値）
+const CBR_CHUNK_BYTES: usize = 1140;
+
+/// CBR 時の 1 ティックあたり最大書き込みサイズ
+const CBR_MAX_WRITE_BYTES: usize = 8192;
+
+type CbrPausedMap = Rc<RefCell<HashMap<(u64, u64), Instant>>>;
+
+struct CbrLimiter {
+    rate_bytes_per_sec: f64,
+    tokens: f64,
+    max_tokens: f64,
+    last_refill: Instant,
+}
+
+impl CbrLimiter {
+    fn from_env() -> Option<Self> {
+        let mbps: f64 = std::env::var("TQUIC_CBR_MBPS").ok()?.trim().parse().ok()?;
+        if !mbps.is_finite() || mbps <= 0.0 {
+            return None;
+        }
+        let rate_bytes_per_sec = mbps * 1_000_000.0 / 8.0;
+        let max_tokens = (rate_bytes_per_sec * 0.05).max(CBR_MAX_WRITE_BYTES as f64);
+        Some(Self {
+            rate_bytes_per_sec,
+            tokens: CBR_CHUNK_BYTES as f64,
+            max_tokens,
+            last_refill: Instant::now(),
+        })
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.max_tokens);
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.tokens = (self.tokens - bytes as f64).max(0.0);
+    }
+
+    fn time_until(&self, needed_bytes: usize) -> Duration {
+        let deficit = (needed_bytes as f64 - self.tokens).max(0.0);
+        if deficit <= 0.0 {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64(deficit / self.rate_bytes_per_sec).max(Duration::from_millis(1))
+    }
+}
+
 /// An HTTP file Server which support HTTP/3 and HTTP/0.9 over QUIC.
 struct Server {
     /// QUIC endpoint
@@ -274,6 +325,8 @@ struct Server {
 
     /// Packet read buffer
     recv_buf: Vec<u8>,
+
+    cbr_paused: CbrPausedMap,
 }
 
 impl Server {
@@ -342,7 +395,16 @@ impl Server {
         let poll = mio::Poll::new()?;
         let registry = poll.registry();
 
-        let handlers = ServerHandler::new(option)?;
+        let cbr_paused: CbrPausedMap = Rc::new(RefCell::new(HashMap::new()));
+        if let Some(lim) = CbrLimiter::from_env() {
+            info!(
+                "CBR rate limit enabled: {:.3} Mbps ({:.0} bytes/sec)",
+                lim.rate_bytes_per_sec * 8.0 / 1_000_000.0,
+                lim.rate_bytes_per_sec
+            );
+        }
+
+        let handlers = ServerHandler::new(option, cbr_paused.clone())?;
         let sock = Rc::new(QuicSocket::new(&option.listen, registry)?);
 
         Ok(Server {
@@ -350,6 +412,7 @@ impl Server {
             poll,
             sock,
             recv_buf: vec![0u8; MAX_BUF_SIZE],
+            cbr_paused,
         })
     }
 
@@ -389,6 +452,34 @@ impl Server {
 
         Ok(())
     }
+
+    fn wake_cbr_streams(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        {
+            let mut paused = self.cbr_paused.borrow_mut();
+            paused.retain(|&(conn_idx, stream_id), &mut wake_at| {
+                if wake_at <= now {
+                    due.push((conn_idx, stream_id));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (conn_idx, stream_id) in due {
+            if let Some(conn) = self.endpoint.conn_get_mut(conn_idx) {
+                _ = conn.stream_want_write(stream_id, true);
+            }
+        }
+    }
+
+    fn next_cbr_timeout(&self, now: Instant) -> Option<Duration> {
+        self.cbr_paused
+            .borrow()
+            .values()
+            .min()
+            .map(|&wake_at| wake_at.saturating_duration_since(now))
+    }
 }
 
 fn convert_address_token_key(key: &str) -> [u8; 16] {
@@ -405,6 +496,7 @@ struct Response {
     body: Bytes,
     body_written: usize,
     dummy_total: usize,
+    cbr: Option<CbrLimiter>,
 }
 
 #[derive(Default)]
@@ -432,6 +524,8 @@ struct ConnectionHandler {
 
     /// Mapping stream id to request body data.
     request_bodies: HashMap<u64, Vec<u8>>,
+
+    cbr_paused: CbrPausedMap,
 }
 
 impl ConnectionHandler {
@@ -550,6 +644,7 @@ impl ConnectionHandler {
                 body,
                 body_written: written,
                 dummy_total: 0,
+                cbr: None,
             };
 
             self.responses.insert(stream_id, response);
@@ -771,6 +866,7 @@ fn process_h3_request(
                     body,
                     body_written: 0,
                     dummy_total, // 修正: 受け取ったダミーサイズをセット
+                    cbr: CbrLimiter::from_env(),
                 };
                 self.responses.insert(stream_id, response);
                 self.send_h3_response(conn, stream_id); // 以降の送信ループ処理へ移譲
@@ -781,6 +877,7 @@ fn process_h3_request(
                     body,
                     body_written: 0,
                     dummy_total, // 修正: 受け取ったダミーサイズをセット
+                    cbr: CbrLimiter::from_env(),
                 };
                 self.responses.insert(stream_id, response);
             }
@@ -903,14 +1000,20 @@ fn process_h3_request(
         }
     }
 
-    fn send_h3_response(&mut self, conn: &mut Connection, stream_id: u64) {
+fn send_h3_response(&mut self, conn: &mut Connection, stream_id: u64) {
+        let conn_idx = conn.index().unwrap();
         let h3_conn = self.h3_conn.as_mut().unwrap();
-        let response = self.responses.get_mut(&stream_id).unwrap();
+        let response = match self.responses.get_mut(&stream_id) {
+            Some(r) => r,
+            None => return,
+        };
+
         if let Some(ref headers) = response.headers {
             match h3_conn.send_headers(conn, stream_id, headers, false) {
                 Ok(_) => (),
                 Err(tquic::h3::Http3Error::StreamBlocked) => {
                     debug!("{} stream blocked", conn.trace_id());
+                    _ = conn.stream_want_write(stream_id, true);
                     return;
                 }
                 Err(e) => {
@@ -920,64 +1023,98 @@ fn process_h3_request(
             }
         }
         response.headers = None;
-        
-        if response.dummy_total > 0 {
-            let chunk_size = 65536; // 64KBの固定長使い回しバッファ
-            let dummy_chunk = Bytes::from(vec![0u8; chunk_size]);
 
-            while response.body_written < response.dummy_total {
-                let remain = response.dummy_total - response.body_written;
-                let to_send = std::cmp::min(chunk_size, remain);
-                let is_fin = (response.body_written + to_send) >= response.dummy_total;
-
-                let written = match h3_conn.send_body(
-                    conn,
-                    stream_id,
-                    dummy_chunk.slice(0..to_send),
-                    is_fin,
-                ) {
-                    Ok(v) => v,
-                    Err(tquic::h3::Http3Error::Done) => return, // バッファフル。次回イベントで再開
-                    Err(e) => {
-                        self.responses.remove(&stream_id);
-                        error!("{} stream send failed {:?}", conn.trace_id(), e);
-                        return;
-                    }
-                };
-
-                if written == 0 {
-                    return;
-                }
-
-                response.body_written += written;
-                if written < to_send {
-                    return; // 一部のみ書き込めた場合も次回を待つ
-                }
+        let total_len = if response.dummy_total > 0 {
+            if response.body.is_empty() {
+                response.body = Bytes::from(vec![0u8; 65536]);
             }
+            response.dummy_total
+        } else {
+            response.body.len()
+        };
 
-            if response.body_written >= response.dummy_total {
-                self.responses.remove(&stream_id);
-            }
+        if total_len == 0 {
+            let _ = h3_conn.send_body(conn, stream_id, Bytes::new(), true);
+            self.responses.remove(&stream_id);
+            self.cbr_paused.borrow_mut().remove(&(conn_idx, stream_id));
+            _ = conn.stream_want_write(stream_id, false);
             return;
         }
 
-        let written = match h3_conn.send_body(
-            conn,
-            stream_id,
-            response.body.slice(response.body_written..),
-            true,
-        ) {
-            Ok(v) => v,
-            Err(tquic::h3::Http3Error::Done) => 0,
-            Err(e) => {
-                self.responses.remove(&stream_id);
-                error!("{} stream send failed {:?}", conn.trace_id(), e);
+        let mut remove_response = false;
+
+        while response.body_written < total_len {
+            let remain = total_len - response.body_written;
+
+            let to_send = if let Some(ref mut cbr) = response.cbr {
+                let now = Instant::now();
+                cbr.refill(now);
+                let min_chunk = CBR_CHUNK_BYTES.min(remain);
+                if (cbr.tokens as usize) < min_chunk {
+                    let wait = cbr.time_until(min_chunk);
+                    self.cbr_paused
+                        .borrow_mut()
+                        .insert((conn_idx, stream_id), now + wait);
+                    _ = conn.stream_want_write(stream_id, false);
+                    return;
+                }
+                if remain <= CBR_CHUNK_BYTES {
+                    remain
+                } else {
+                    let n_chunks = (cbr.tokens as usize) / CBR_CHUNK_BYTES;
+                    (n_chunks * CBR_CHUNK_BYTES)
+                        .min(CBR_MAX_WRITE_BYTES)
+                        .min(remain)
+                }
+            } else if response.dummy_total > 0 {
+                65536.min(remain)
+            } else {
+                remain
+            };
+
+            let is_fin = (response.body_written + to_send) >= total_len;
+            let data = if response.dummy_total > 0 {
+                response.body.slice(0..to_send)
+            } else {
+                response
+                    .body
+                    .slice(response.body_written..response.body_written + to_send)
+            };
+
+            let written = match h3_conn.send_body(conn, stream_id, data, is_fin) {
+                Ok(v) => v,
+                Err(tquic::h3::Http3Error::Done) => {
+                    _ = conn.stream_want_write(stream_id, true);
+                    return;
+                }
+                Err(e) => {
+                    error!("{} stream send failed {:?}", conn.trace_id(), e);
+                    remove_response = true;
+                    break;
+                }
+            };
+
+            if written == 0 {
+                _ = conn.stream_want_write(stream_id, true);
                 return;
             }
-        };
-        response.body_written += written;
-        if response.body_written == response.body.len() {
+
+            if let Some(ref mut cbr) = response.cbr {
+                cbr.consume(written);
+            }
+            response.body_written += written;
+
+            if written < to_send {
+                _ = conn.stream_want_write(stream_id, true);
+                return;
+            }
+        }
+
+        let finished = remove_response || response.body_written >= total_len;
+        if finished {
             self.responses.remove(&stream_id);
+            self.cbr_paused.borrow_mut().remove(&(conn_idx, stream_id));
+            _ = conn.stream_want_write(stream_id, false);
         }
     }
 
@@ -986,10 +1123,9 @@ fn process_h3_request(
             return;
         }
 
-        _ = conn.stream_want_write(stream_id, true);
-
         match self.app_proto {
             ApplicationProto::Interop | ApplicationProto::Http09 => {
+                _ = conn.stream_want_write(stream_id, true);
                 self.send_http09_response(conn, stream_id)
             }
             ApplicationProto::H3 => self.send_h3_response(conn, stream_id),
@@ -1012,10 +1148,13 @@ struct ServerHandler {
 
     /// Qlog directory
     qlog_dir: Option<String>,
+
+    /// Paused streams waiting for CBR tokens
+    cbr_paused: CbrPausedMap,
 }
 
 impl ServerHandler {
-    fn new(option: &ServerOpt) -> Result<Self> {
+    fn new(option: &ServerOpt, cbr_paused: CbrPausedMap) -> Result<Self> {
         let keylog = match &option.keylog_file {
             Some(keylog_file) => Some(
                 std::fs::OpenOptions::new()
@@ -1032,6 +1171,7 @@ impl ServerHandler {
             conns: FxHashMap::default(),
             keylog,
             qlog_dir: option.qlog_dir.clone(),
+            cbr_paused,
         })
     }
 
@@ -1045,6 +1185,7 @@ impl ServerHandler {
         let mut conn_handler = ConnectionHandler {
             app_proto: ApplicationProto::from_slice(conn.application_proto()),
             root: self.root.clone(),
+            cbr_paused: self.cbr_paused.clone(),
             ..Default::default()
         };
 
@@ -1114,6 +1255,7 @@ impl TransportHandler for ServerHandler {
 
         let index = conn.index().unwrap();
         self.conns.remove(&index);
+        self.cbr_paused.borrow_mut().retain(|&(c, _), _| c != index);
     }
 
     fn on_stream_created(&mut self, conn: &mut Connection, stream_id: u64) {
@@ -1128,6 +1270,10 @@ impl TransportHandler for ServerHandler {
             || conn_handler.app_proto == ApplicationProto::Http09
         {
             conn_handler.http09_requests.insert(stream_id, b"".to_vec());
+        }
+       
+        if let Some(index) = conn.index() {
+            self.cbr_paused.borrow_mut().remove(&(index, stream_id));
         }
     }
 
@@ -1184,11 +1330,20 @@ fn main() -> Result<()> {
     );
     let mut events = mio::Events::with_capacity(1024);
     loop {
+        server.wake_cbr_streams(Instant::now());
+
         if let Err(e) = server.endpoint.process_connections() {
             error!("process connections error: {:?}", e);
         }
 
-        let timeout = server.endpoint.timeout();
+        let endpoint_timeout = server.endpoint.timeout();
+        let cbr_timeout = server.next_cbr_timeout(Instant::now());
+        let timeout = match (endpoint_timeout, cbr_timeout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         debug!(
             "{} wait for io events, timeout: {:?}",
             server.endpoint.trace_id(),
@@ -1204,8 +1359,6 @@ fn main() -> Result<()> {
         }
 
         // Process timeout events.
-        // Note: Since `poll()` doesn't clearly tell if there was a timeout when it returns,
-        // it is up to the endpoint to check for a timeout and deal with it.
         server.endpoint.on_timeout(Instant::now());
     }
 }
